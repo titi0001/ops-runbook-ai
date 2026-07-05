@@ -1,0 +1,11 @@
+services:
+  ops-runbook-ai:
+    build: .
+    ports:
+      - "3000:3000"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3000
+      LOG_LEVEL: info
+      RUNBOOKS_DIR: docs/runbooks
+      MAX_TOOL_CALLS: 3
