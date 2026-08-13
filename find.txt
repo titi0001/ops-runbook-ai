@@ -1,0 +1,357 @@
+#!/usr/bin/env bash
+# findings.sh — ONE read-only tool for the GitHub security-posture
+# findings. Org-agnostic (no tenant hardcoded). Only GETs / GraphQL
+# queries — it never changes anything.
+#
+# Usage:
+#   findings.sh status                       # state of every finding
+#   findings.sh evidence <ruleset name|id>   # proof rules are applied
+#
+# Common flags (before or after the subcommand):
+#   --org ORG          organization  (or export GITHUB_ORG)
+#   --enterprise ENT   enterprise    (or export GITHUB_ENTERPRISE)
+#   --verbose          page-by-page logs
+#
+# evidence flags:
+#   --period P         hour|day|week|month (PT aliases ok; API max month)
+#   --out FILE         output JSON (default ./ruleset-evidence-<id>-<period>.json)
+#   --parallel N       parallel detail fetches (default 12)
+#
+# status flags:
+#   --outdir DIR       raw outputs dir (default ./evidence)
+#
+# Examples:
+#   findings.sh status --org my-org --enterprise my-ent
+#   findings.sh evidence "Restrict users from deleting and force pushing to the default branch" --org my-org --period month
+#   findings.sh evidence 17228104 --org my-org
+#
+# Notes:
+#   - A 403/404 usually means MISSING SCOPE/ROLE, not absence:
+#     gh auth refresh -h github.com -s admin:org   (org data)
+#     gh auth refresh -h github.com -s read:enterprise (enterprise data)
+#   - evidence auto-adapts: ruleset in `evaluate` -> filters evaluate
+#     suites; after `active` the same command keeps working.
+#   - Scope: evidence touches ONLY the target ruleset — other teams'
+#     rulesets (AppSec/SOX/Copilot/Secret Scanning) are never read
+#     beyond the listing.
+set -euo pipefail
+
+VERBOSE=0
+ORG="${GITHUB_ORG:-}"
+ENT="${GITHUB_ENTERPRISE:-}"
+PERIOD="week" OUT="" PARALLEL=12 OUTDIR="./evidence"
+TARGET="" CMD=""
+
+usage() { grep '^#' "$0" | sed 's/^# \{0,1\}//' | sed '1d'; exit "${1:-0}"; }
+die()   { echo "ERROR: $*" >&2; exit 1; }
+log()   { [ "$VERBOSE" = "1" ] && echo "$@" >&2 || true; }
+info()  { echo "$@" >&2; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    status|evidence)  CMD="$1"; shift ;;
+    --org)            ORG="$2"; shift 2 ;;
+    --enterprise)     ENT="$2"; shift 2 ;;
+    --period)         PERIOD="$2"; shift 2 ;;
+    --out)            OUT="$2"; shift 2 ;;
+    --outdir)         OUTDIR="$2"; shift 2 ;;
+    --parallel)       PARALLEL="$2"; shift 2 ;;
+    --verbose)        VERBOSE=1; shift ;;
+    -h|--help|help)   usage ;;
+    --*)              die "unknown flag: $1 (see --help)" ;;
+    *)                TARGET="$1"; shift ;;
+  esac
+done
+[ -n "$CMD" ] || usage 1
+[ -n "$ORG" ] || die "org missing — use --org <org> or export GITHUB_ORG"
+
+normalize_period() {
+  case "$(echo "${1:-}" | tr '[:upper:]' '[:lower:]')" in
+    hour|hours|hora|horas)      echo "hour" ;;
+    day|days|dia|dias)          echo "day" ;;
+    week|weeks|semana|semanas)  echo "week" ;;
+    month|months|mes|mês|meses) echo "month" ;;
+    *) die "invalid period '$1' — use hour|day|week|month" ;;
+  esac
+}
+
+# ---------------------------------------------------------------- status
+cmd_status() {
+  local STAMP RAW
+  STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+  RAW="$OUTDIR/findings-status-$ORG-$STAMP"
+  mkdir -p "$RAW"
+
+  say() { printf '\n== %s ==\n' "$*"; }
+  try() { # <file> <gh args...>
+    local f="$RAW/$1"; shift
+    local out
+    if out="$(gh "$@" 2>&1)"; then
+      printf '%s\n' "$out" | tee "$f"
+    else
+      printf 'NO ACCESS (likely scope/role): %s\n' "$out" | head -3
+      printf '%s\n' "$out" > "$f.err"
+    fi
+  }
+
+  echo "org: $ORG · enterprise: ${ENT:-'(not set — use --enterprise for 17/18)'}"
+  echo "timestamp: $STAMP · raw output: $RAW/"
+
+  say "Findings 1-3 — default-branch ruleset (deletion / force push / PR)"
+  try rulesets.json api "/orgs/$ORG/rulesets" --jq \
+    '.[] | "\(.id)\t\(.enforcement)\t\(.name)"'
+  echo "-- rules relevant to findings 1-3 (per ruleset) --"
+  local id out detail="$RAW/rulesets-rules.txt"
+  : > "$detail"
+  for id in $(gh api "/orgs/$ORG/rulesets" --jq '.[].id' 2>/dev/null); do
+    out="$(gh api "/orgs/$ORG/rulesets/$id" --jq \
+      'select([.rules[].type] | any(. == "deletion" or
+         . == "non_fast_forward" or . == "pull_request")) |
+       "\(.name) [\(.enforcement)] rules: \([.rules[].type]|join(","))
+     refs: \(.conditions.ref_name.include|join(","))"' 2>/dev/null)" \
+      && [ -n "$out" ] && printf '%s\n' "$out" | tee -a "$detail"
+  done
+  echo "(saved: $(basename "$detail") — answers 'is pull_request already"
+  echo " covered, and by which ruleset?')"
+  echo "(application evidence -> findings.sh evidence <ruleset>;"
+  echo " scope: only the default-branch ruleset is ours — AppSec/SOX/"
+  echo " Copilot/Secret-Scanning rulesets belong to other teams)"
+
+  say "Findings 4 / 12 — Actions allowed policy (org)"
+  try actions-permissions.json api "/orgs/$ORG/actions/permissions"
+
+  say "Findings 5 / 13 — default GITHUB_TOKEN workflow permissions (org)"
+  try workflow-permissions.json api "/orgs/$ORG/actions/permissions/workflow"
+
+  say "Finding 6 — SCIM coverage"
+  if [ -n "$ENT" ]; then
+    echo "-- best-effort EMU SCIM probe (needs a SCIM-scoped token; NO"
+    echo "   ACCESS here is expected with a normal token) --"
+    try scim-probe.json api "/scim/v2/enterprises/$ENT/Users?count=1" \
+      --jq '{totalResults}'
+  fi
+  echo "manual: enterprise Settings -> Identity provider + IdP dashboard"
+
+  say "Finding 7 — PATs without expiration"
+  echo "-- fine-grained PATs with org access (classic PATs have no API"
+  echo "   route; the NHI/classic set needs the enterprise UI) --"
+  try org-pats.json api "/orgs/$ORG/personal-access-tokens?per_page=100" \
+    --jq '.[] | "\(.owner.login)\t\(.token_expires_at // "no-expiry")"'
+  echo "manual: https://github.com/enterprises/${ENT:-<ENTERPRISE>}/settings/personal_access_tokens"
+
+  say "Findings 8 / 14 — org SAML SSO provider (GraphQL)"
+  try org-saml.json api graphql -f query="{
+    organization(login: \"$ORG\") {
+      samlIdentityProvider { ssoUrl issuer } } }"
+
+  say "Finding 9 — GitHub Apps installed (elevated permissions)"
+  try installations.json api "/orgs/$ORG/installations" --jq \
+    '.installations[] | "\(.app_slug)\twrite/admin: \(
+       [.permissions | to_entries[]
+        | select(.value == "write" or .value == "admin")
+        | .key] | join(","))"'
+
+  say "Finding 10 — outside collaborators"
+  try outside-collaborators.json api \
+    "/orgs/$ORG/outside_collaborators?per_page=100" --jq '.[].login'
+
+  say "Finding 11 — org owners (count = dispute evidence)"
+  try owners.json api "/orgs/$ORG/members?role=admin&per_page=100" \
+    --jq '.[].login'
+
+  say "Findings 15 / 16 — IP allow list settings (GraphQL)"
+  try ip-allowlist.json api graphql -f query="{
+    organization(login: \"$ORG\") {
+      ipAllowListEnabledSetting
+      ipAllowListForInstalledAppsEnabledSetting } }"
+
+  if [ -n "$ENT" ]; then
+    say "Finding 17 — enterprise SAML SSO (GraphQL)"
+    try enterprise-saml.json api graphql -f query="{
+      enterprise(slug: \"$ENT\") {
+        ownerInfo { samlIdentityProvider {
+          ssoUrl issuer signatureMethod digestMethod } } } }"
+
+    say "Finding 18 — 2FA methods (EMU: setting absent by design)"
+    echo "manual: https://github.com/enterprises/$ENT/settings/security"
+    echo "(EMU tenant -> absence of the setting IS the dispute evidence)"
+  fi
+  echo "-- adjacent org-level evidence: 2FA required flag --"
+  try org-2fa.json api "/orgs/$ORG" \
+    --jq '{two_factor_requirement_enabled}'
+
+  say "Finding 19 — privileged accounts without SSO"
+  echo "-- SSO-linked logins (GraphQL, ALL pages) — an owner absent from"
+  echo "   this list is a candidate; absence is only meaningful because"
+  echo "   the list below is complete (see COMPLETE/PARTIAL marker) --"
+  local f="$RAW/sso-linked.json" cur="" page resp count=0 pages=0 complete=1
+  : > "$f"
+  while :; do
+    page=$(gh api graphql -f query="{
+      organization(login: \"$ORG\") {
+        samlIdentityProvider {
+          externalIdentities(first: 100${cur:+, after: \\\"$cur\\\"}) {
+            pageInfo { hasNextPage endCursor }
+            nodes { user { login } } } } } }" 2>/dev/null) || { complete=0; break; }
+    resp=$(jq -r '.data.organization.samlIdentityProvider.externalIdentities.nodes[]?.user.login // empty' <<<"$page" 2>/dev/null)
+    [ -n "$resp" ] && printf '%s\n' "$resp" >> "$f"
+    count=$(( count + $(printf '%s' "$resp" | grep -c . || true) ))
+    pages=$(( pages + 1 ))
+    [ "$(jq -r '.data.organization.samlIdentityProvider.externalIdentities.pageInfo.hasNextPage' <<<"$page" 2>/dev/null)" = "true" ] || break
+    cur=$(jq -r '.data.organization.samlIdentityProvider.externalIdentities.pageInfo.endCursor' <<<"$page")
+    log "  sso-linked page $pages ($count logins so far)"
+  done
+  if [ "$complete" = "1" ]; then
+    echo "SSO-linked identities: $count (pages: $pages) -> COMPLETE"
+    echo "an owner missing from sso-linked.json IS meaningful evidence"
+  else
+    echo "SSO-linked identities: $count collected -> PARTIAL (query failed"
+    echo "mid-pagination: likely scope/role). Absence proves NOTHING here"
+  fi
+  echo "cross-check: owners list (finding 11) vs sso-linked.json;"
+  echo "on EMU tenants identities live at the enterprise IdP instead"
+
+  echo
+  echo "done. raw JSON/outputs in: $RAW/"
+}
+
+# -------------------------------------------------------------- evidence
+cmd_evidence() {
+  [ -n "$TARGET" ] || die "evidence needs a ruleset: findings.sh evidence <name|id>"
+  PERIOD="$(normalize_period "$PERIOD")"
+
+  # resolve ruleset (numeric = id, otherwise exact name, case-insensitive)
+  local RID RNAME RENF all matches count meta
+  if [[ "$TARGET" =~ ^[0-9]+$ ]]; then
+    meta=$(gh api "/orgs/$ORG/rulesets/$TARGET" --jq '{id,name,enforcement}') \
+      || die "cannot read ruleset id=$TARGET in '$ORG' (403/404 = role/scope)"
+    RID=$(jq -r '.id' <<<"$meta"); RNAME=$(jq -r '.name' <<<"$meta")
+    RENF=$(jq -r '.enforcement' <<<"$meta")
+  else
+    all=$(gh api "/orgs/$ORG/rulesets") \
+      || die "cannot list rulesets for '$ORG' (403/404 = role/scope)"
+    matches=$(jq --arg n "$TARGET" \
+      '[.[] | select(.name|ascii_downcase == ($n|ascii_downcase))]' <<<"$all")
+    count=$(jq 'length' <<<"$matches")
+    if [ "$count" -eq 0 ]; then
+      info "no ruleset named '$TARGET' in '$ORG'. Available:"
+      jq -r '.[] | "  - \(.name) (id=\(.id), \(.enforcement))"' <<<"$all" >&2
+      exit 1
+    fi
+    [ "$count" -eq 1 ] || die "multiple rulesets named '$TARGET' — use the id"
+    RID=$(jq -r '.[0].id' <<<"$matches")
+    RNAME=$(jq -r '.[0].name' <<<"$matches")
+    RENF=$(jq -r '.[0].enforcement' <<<"$matches")
+  fi
+  [ -n "$OUT" ] || OUT="./ruleset-evidence-${RID}-${PERIOD}.json"
+
+  # auto mode: only filter evaluate-mode suites while in evaluate
+  local EVAL_QS=""
+  [ "$RENF" = "evaluate" ] && EVAL_QS="&evaluate_status=evaluate"
+
+  info "ruleset : $RNAME (id=$RID, $RENF)"
+  info "org     : $ORG · period: $PERIOD · out: $OUT"
+
+  local WORKDIR; WORKDIR=$(mktemp -d); trap 'rm -rf "$WORKDIR"' RETURN
+
+  fetch_list() { # <result> <max_pages>
+    local result="$1" max_pages="$2" page=1 resp count total=0
+    local f="$WORKDIR/${result}.ndjson"; : > "$f"
+    while (( page <= max_pages )); do
+      resp=$(gh api "/orgs/$ORG/rulesets/rule-suites?time_period=$PERIOD${EVAL_QS}&rule_suite_result=$result&per_page=100&page=$page" \
+        2>/dev/null) || { log "  $result page $page: request failed"; break; }
+      jq -e 'type=="array"' >/dev/null 2>&1 <<<"$resp" \
+        || { log "  $result page $page: bad response"; break; }
+      count=$(jq 'length' <<<"$resp")
+      log "  $result page $page: $count"
+      (( count == 0 )) && break
+      jq -c '.[]' <<<"$resp" >> "$f"
+      total=$((total + count))
+      (( count < 100 )) && break
+      page=$((page + 1))
+    done
+    info "  $result: $total suites"
+  }
+
+  info "fetching rule suites (fail/bypass prioritized, pass sampled):"
+  fetch_list fail 5
+  fetch_list bypass 5
+  fetch_list pass 2
+
+  shopt -s nullglob
+  local f
+  for f in "$WORKDIR"/*.ndjson; do jq -r '.id' "$f" 2>/dev/null || true; done \
+    | sort -un > "$WORKDIR/ids.txt"
+  local TOTAL; TOTAL=$(wc -l < "$WORKDIR/ids.txt" | tr -d ' ')
+  info "detailing $TOTAL unique suites (parallel=$PARALLEL)..."
+
+  mkdir -p "$WORKDIR/details"
+  cat > "$WORKDIR/fetch_one.sh" <<'EOS'
+#!/usr/bin/env bash
+set -euo pipefail
+id="$1"; org="$2"; rid="$3"; dir="$4"
+detail=$(gh api "/orgs/$org/rulesets/rule-suites/$id" 2>/dev/null || true)
+[ -z "$detail" ] && exit 0
+jq -c --argjson rid "$rid" '
+  select([.rule_evaluations[]? | select(.rule_source.id == $rid)]
+         | length > 0) |
+  { id, actor_name, repository_name, ref, pushed_at,
+    result, evaluation_result,
+    rules: [.rule_evaluations[] | select(.rule_source.id == $rid) |
+      {rule_type, result, details}] }' <<<"$detail" \
+  > "$dir/$id.json" || true
+[ -s "$dir/$id.json" ] || rm -f "$dir/$id.json"
+EOS
+  chmod +x "$WORKDIR/fetch_one.sh"
+  if [ "$TOTAL" -gt 0 ]; then
+    xargs -P "$PARALLEL" -I{} "$WORKDIR/fetch_one.sh" \
+      {} "$ORG" "$RID" "$WORKDIR/details" < "$WORKDIR/ids.txt"
+  fi
+
+  local MATCHED="$WORKDIR/matched.ndjson"; : > "$MATCHED"
+  for f in "$WORKDIR/details"/*.json; do
+    cat "$f" >> "$MATCHED"; echo >> "$MATCHED"
+  done
+
+  jq -s \
+    --argjson rid "$RID" --arg name "$RNAME" --arg enforcement "$RENF" \
+    --arg period "$PERIOD" --arg org "$ORG" \
+    '
+    def res: (.evaluation_result // .result);
+    { org: $org, ruleset_id: $rid, ruleset_name: $name,
+      ruleset_enforcement: $enforcement, time_period: $period,
+      note: "Rule Suites API max time_period=month; fail(5p)+bypass(5p)+pass(2p) sampling",
+      suites_matching_ruleset: length,
+      summary: { pass:   [.[] | select(res=="pass")]   | length,
+                 fail:   [.[] | select(res=="fail")]   | length,
+                 bypass: [.[] | select(res=="bypass")] | length },
+      per_rule: ( [.[] | .rules[] | {rule_type, result}]
+                  | group_by(.rule_type)
+                  | map({ rule: .[0].rule_type,
+                          pass:   [.[] | select(.result=="pass")]   | length,
+                          fail:   [.[] | select(.result=="fail")]   | length,
+                          bypass: [.[] | select(.result=="bypass")] | length }) ),
+      would_block: [ .[] | select(res=="fail")
+                     | {pushed_at, repository_name, ref, actor_name,
+                        rules: [.rules[] | select(.result=="fail") | .rule_type]} ],
+      unique_repos:  ([.[] | .repository_name] | unique | length),
+      unique_actors: ([.[] | .actor_name]      | unique | length),
+      conclusion: ( if length == 0
+          then "no suites touched this ruleset in the period"
+          elif ([.[] | select(res=="fail")] | length) == 0
+          then "no would-block events -> no legitimate flow would be blocked"
+          else "\([.[] | select(res=="fail")] | length) would-block event(s) -> review before activating"
+          end ),
+      suites: . }' "$MATCHED" > "$OUT"
+
+  echo
+  jq '{ruleset_name, ruleset_enforcement, time_period,
+       suites_matching_ruleset, summary, per_rule,
+       unique_repos, unique_actors, conclusion}' "$OUT"
+  info "saved: $OUT"
+}
+
+case "$CMD" in
+  status)   cmd_status ;;
+  evidence) cmd_evidence ;;
+esac
